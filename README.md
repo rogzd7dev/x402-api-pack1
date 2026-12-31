@@ -116,3 +116,9 @@ X05, X06 or X07, so none is included rather than shipping a partial one.
 ## License
 
 MIT License
+
+## Links & Contact
+
+- **Hosted Cloud Actors (Apify Store)**: https://apify.com/bespoken
+- **Updates & Direct Contact (X)**: https://x.com/amberintel
+- **GitHub Profile**: https://github.com/rogzd7dev
