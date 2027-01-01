@@ -9,7 +9,6 @@ successful 200 delivery).
 import base64
 import hashlib
 import html.parser
-import ipaddress
 import json
 import math
 import re
@@ -18,7 +17,8 @@ from decimal import Decimal
 from urllib.parse import urlparse
 
 from . import config
-from .transport import TransportError, TransportTimeout
+from .transport import (TransportError, TransportTimeout, is_public_host,
+                        strict_loads)
 
 
 class ServiceError(Exception):
@@ -32,23 +32,17 @@ class ServiceError(Exception):
 # --------------------------------------------------------------------------
 # Shared SSRF guard (X01/X03 acceptance: internal addresses are refused).
 # --------------------------------------------------------------------------
-_BLOCKED_HOSTNAMES = {"localhost", "metadata.google.internal"}
-
-
 def assert_public_url(url):
-    parsed = urlparse(url or "")
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ServiceError(400, "bad_url", "url must be an absolute http(s) URL")
-    host = parsed.hostname.lower()
-    if host in _BLOCKED_HOSTNAMES or host.endswith(".local") or host.endswith(".internal"):
-        raise ServiceError(400, "ssrf_blocked", f"host {host} is not a public target")
     try:
-        ip = ipaddress.ip_address(host)
+        parsed = urlparse(url if isinstance(url, str) else "")
+        host = parsed.hostname
     except ValueError:
-        return parsed  # ordinary hostname; DNS resolution is out of scope offline
-    if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
-            or ip.is_multicast or ip.is_unspecified):
-        raise ServiceError(400, "ssrf_blocked", f"IP {host} is in a non-public range")
+        host = None
+    if not host or parsed.scheme not in ("http", "https"):
+        raise ServiceError(400, "bad_url", "url must be an absolute http(s) URL")
+    if not is_public_host(host):
+        raise ServiceError(400, "ssrf_blocked",
+                           f"host {host} is not a public target")
     return parsed
 
 
@@ -122,6 +116,9 @@ def svc_browse_extract(body, transport):
         return 200, {"ok": False, "error": "fetch_timeout", "billable": False}
     except TransportError as e:
         return 200, {"ok": False, "error": f"fetch_error: {e}", "billable": False}
+    if status >= 400:
+        return 200, {"ok": False, "error": f"upstream_http_{status}",
+                     "billable": False}
     text = raw.decode("utf-8", errors="replace")
     parser = _MarkdownExtractor()
     parser.feed(text)
@@ -151,7 +148,10 @@ def _rpc(transport, url, payload, timeout=5):
     status, raw = transport.fetch(url, method="POST", data=data, timeout=timeout)
     if status != 200:
         raise TransportError(f"rpc http {status}")
-    return json.loads(raw.decode("utf-8"))
+    doc = strict_loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("result"), dict):
+        raise TransportError("no JSON-RPC result object")
+    return doc["result"]
 
 
 def svc_mcp_inspect(body, transport):
@@ -175,9 +175,13 @@ def svc_mcp_inspect(body, transport):
                      "tools_count": 0, "schema_warnings": [],
                      "billable": False}
     latency_ms = int((time.monotonic() - started) * 1000)
-    tool_list = tools.get("result", {}).get("tools", [])
-    warnings = [f"tool {t.get('name', '?')} missing description"
-                for t in tool_list if not t.get("description")]
+    listed = tools.get("tools")
+    if not isinstance(listed, list):
+        listed = [None]
+    tool_list = [t for t in listed if isinstance(t, dict)]
+    warnings = ["tools/list entry is not an object"] * (len(listed) - len(tool_list))
+    warnings += [f"tool {t.get('name', '?')} missing description"
+                 for t in tool_list if not t.get("description")]
     if body.get("full_audit"):
         for t in tool_list:
             if "inputSchema" not in t:
@@ -188,15 +192,16 @@ def svc_mcp_inspect(body, transport):
         well_known = f"{parsed.scheme}://{parsed.netloc}/.well-known/oauth-authorization-server"
         try:
             st, raw = transport.fetch(well_known, timeout=5)
-            meta = json.loads(raw.decode("utf-8")) if st == 200 else {}
-            oauth_valid = bool(meta.get("issuer") and meta.get("authorization_endpoint"))
+            meta = strict_loads(raw.decode("utf-8")) if st == 200 else {}
+            oauth_valid = isinstance(meta, dict) and bool(
+                meta.get("issuer") and meta.get("authorization_endpoint"))
         except (TransportError, TransportTimeout, ValueError):
             oauth_valid = False
     return 200, {
         "ok": True,
         "reachable": True,
         "latency_ms": latency_ms,
-        "protocol_version": init.get("result", {}).get("protocolVersion"),
+        "protocol_version": init.get("protocolVersion"),
         "oauth_metadata_valid": oauth_valid,
         "tools_count": len(tool_list),
         "schema_warnings": warnings,
@@ -224,42 +229,45 @@ def svc_context_trim(body, transport=None):
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise ServiceError(400, "bad_param", "messages must be a non-empty list")
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict) or not isinstance(m.get("role", ""), str) \
+                or not isinstance(m.get("content"), (str, type(None))):
+            raise ServiceError(400, "bad_param",
+                               f"messages[{i}] must be an object with a string "
+                               "role and a string or null content")
     target = body.get("target_tokens")
-    if not isinstance(target, int) or target <= 0:
+    if type(target) is not int or target <= 0:
         raise ServiceError(400, "bad_param", "target_tokens must be a positive int")
     original = sum(_msg_tokens(m) for m in messages)
     work = [dict(m) for m in messages]
     fixes = []
     if body.get("dedupe_tool_outputs", True):
         seen = {}
-        for m in work:
+        for i, m in enumerate(work):
             if m.get("role") == "tool":
                 digest = hashlib.sha256(
-                    re.sub(r"\s+", " ", m.get("content", "").strip()).encode()
-                ).hexdigest()
-                if digest in seen:
-                    m["content"] = f"[duplicate tool output folded; first seen at index {seen[digest]}]"
-                    m["_folded"] = True
-                else:
-                    seen[digest] = work.index(m)
-        if any(m.get("_folded") for m in work):
-            fixes.append("deduped_tool_outputs")
+                    " ".join((m.get("content") or "").split()).encode(
+                        "utf-8", "surrogatepass")).hexdigest()
+                first = seen.setdefault(digest, i)
+                folded = dict(m, content="[duplicate tool output folded; first "
+                                         f"seen at index {first}]")
+                if first != i and _msg_tokens(folded) < _msg_tokens(m):
+                    work[i] = folded
+                    if not fixes:
+                        fixes.append("deduped_tool_outputs")
     total = sum(_msg_tokens(m) for m in work)
     keep_recent = 4
-    if total > target:
-        # Drop oldest non-system messages first; system prompts and the most
-        # recent `keep_recent` messages are always preserved (spec acceptance).
-        idx = 0
-        while total > target and idx < len(work):
-            m = work[idx]
-            protected = m.get("role") == "system" or idx >= len(work) - keep_recent
-            if not protected and not m.get("_dropped"):
-                total -= _msg_tokens(m)
-                m["_dropped"] = True
-                fixes.append(f"dropped_message_{idx}")
-            idx += 1
-    trimmed = [{k: v for k, v in m.items() if not k.startswith("_")}
-               for m in work if not m.get("_dropped")]
+    dropped = set()
+    # Drop oldest non-system messages first; system prompts and the most
+    # recent `keep_recent` messages are always preserved (spec acceptance).
+    for i, m in enumerate(work[:-keep_recent]):
+        if total <= target:
+            break
+        if m.get("role") != "system":
+            total -= _msg_tokens(m)
+            dropped.add(i)
+            fixes.append(f"dropped_message_{i}")
+    trimmed = [m for i, m in enumerate(work) if i not in dropped]
     compressed = sum(_msg_tokens(m) for m in trimmed)
     by_role = {}
     for m in trimmed:
@@ -285,37 +293,51 @@ def svc_context_trim(body, transport=None):
 # --------------------------------------------------------------------------
 # X06 SchemaRepair-402: POST /v1/schema/repair-validate
 # --------------------------------------------------------------------------
+def _strip_fence(text):
+    if len(text) < 6 or not (text.startswith("```") and text.endswith("```")):
+        return text
+    inner = text[3:-3]
+    return (inner[4:] if inner[:4].lower() == "json" else inner).strip()
+
+
+_JSON_STRING = r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)'
+
+
+def _sub_outside_strings(pattern, repl, text):
+    """re.sub that leaves double-quoted strings, even a cut-off one, alone."""
+    return re.sub(f"{_JSON_STRING}|{pattern}",
+                  lambda m: m[0] if m[0][0] == '"' else repl(m),
+                  text, flags=re.DOTALL)
+
+
 def _repair_json(raw):
+    """Apply one repair at a time and stop as soon as the text parses, so
+    text that is already valid is never altered."""
     fixes = []
     text = raw.strip()
-    fence = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.DOTALL)
-    if fence:
-        text = fence.group(1)
-        fixes.append("stripped_markdown_fence")
-    if re.search(r",\s*[}\]]", text):
-        text = re.sub(r",(\s*[}\]])", r"\1", text)
-        fixes.append("removed_trailing_comma")
+    steps = (
+        ("stripped_markdown_fence", _strip_fence),
+        ("removed_trailing_comma", lambda t: _sub_outside_strings(
+            r",(\s*[}\]])", lambda m: m[1], t)),
+        # Unquoted keys -> quoted keys (the V4 spec example ships one).
+        ("quoted_unquoted_keys", lambda t: _sub_outside_strings(
+            r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)",
+            lambda m: f'{m[1]}"{m[2]}"{m[3]}', t)),
+        ("converted_single_quotes", lambda t: _sub_outside_strings(
+            r"'([^'\\]*)'", lambda m: json.dumps(m[1]), t)),
+    )
+    for name, step in steps:
+        try:
+            return strict_loads(text), fixes
+        except ValueError:
+            pass
+        repaired = step(text)
+        if repaired != text:
+            fixes.append(name)
+            text = repaired
     try:
-        return json.loads(text), fixes
-    except json.JSONDecodeError:
-        pass
-    # Unquoted keys -> quoted keys (the V4 spec example ships one).
-    quoted = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)", r'\1"\2"\3', text)
-    if quoted != text:
-        fixes.append("quoted_unquoted_keys")
-        text = quoted
-    try:
-        return json.loads(text), fixes
-    except json.JSONDecodeError:
-        pass
-    # Single-quoted strings -> double-quoted (best-effort, deterministic).
-    converted = re.sub(r"'([^'\\]*)'", r'"\1"', text)
-    if converted != text:
-        fixes.append("converted_single_quotes")
-        text = converted
-    try:
-        return json.loads(text), fixes
-    except json.JSONDecodeError:
+        return strict_loads(text), fixes
+    except ValueError:
         pass
     # Truncation repair: close unbalanced brackets in order.
     stack = []
@@ -342,7 +364,7 @@ def _repair_json(raw):
     if stack:
         text += "".join("}" if c == "{" else "]" for c in reversed(stack))
         fixes.append("closed_truncated_brackets")
-    return json.loads(text), fixes  # may raise; caller reports invalid
+    return strict_loads(text), fixes  # may raise; caller reports invalid
 
 
 def _validate(instance, schema, path="$"):
@@ -350,8 +372,8 @@ def _validate(instance, schema, path="$"):
     properties, items, enum). Returns a list of {path, error}."""
     errors = []
     t = schema.get("type")
-    if t:
-        ok = {
+    if "type" in schema:
+        checks = {
             "object": lambda v: isinstance(v, dict),
             "array": lambda v: isinstance(v, list),
             "string": lambda v: isinstance(v, str),
@@ -359,8 +381,9 @@ def _validate(instance, schema, path="$"):
             "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
             "boolean": lambda v: isinstance(v, bool),
             "null": lambda v: v is None,
-        }.get(t, lambda v: True)(instance)
-        if not ok:
+        }
+        if not any(checks[name](instance) for name in
+                   (t if isinstance(t, list) else [t])):
             errors.append({"path": path, "error": f"expected type {t}"})
             return errors
     if "enum" in schema and instance not in schema["enum"]:
@@ -379,20 +402,49 @@ def _validate(instance, schema, path="$"):
     return errors
 
 
+_CHECKED_KEYWORDS = {"type", "required", "properties", "items", "enum"}
+_ANNOTATIONS = {"title", "description", "default", "examples", "$schema",
+                "$id", "$comment"}
+
+
+def _unchecked_keywords(schema):
+    """Schema keywords _validate ignores, so "valid" is never read as more
+    than it is."""
+    found = set(schema) - _CHECKED_KEYWORDS - _ANNOTATIONS
+    for sub in [*schema.get("properties", {}).values(),
+                *([schema["items"]] if "items" in schema else [])]:
+        found |= _unchecked_keywords(sub)
+    return found
+
+
+_NUMBER_RE = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?")
+
+
+def _to_number(text, integer):
+    """The exact number a string spells, or None."""
+    if not _NUMBER_RE.fullmatch(text.strip()):
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None  # more digits than int() accepts
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        if integer:
+            return int(value) if value.is_integer() and abs(value) < 2 ** 53 else None
+    return value
+
+
 def _coerce(instance, schema):
     """Schema-guided safe coercions (string->number/integer/boolean)."""
     fixes = []
     t = schema.get("type")
     if t in ("number", "integer") and isinstance(instance, str):
-        try:
-            value = float(instance)
-            if t == "integer":
-                value = int(value)
-            fixes.append("coerced_string_to_number" if t == "number"
-                         else "coerced_string_to_integer")
-            return value, fixes
-        except ValueError:
+        value = _to_number(instance, t == "integer")
+        if value is None:
             return instance, fixes
+        return value, [f"coerced_string_to_{t}"]
     if t == "boolean" and isinstance(instance, str) and instance.lower() in ("true", "false"):
         fixes.append("coerced_string_to_boolean")
         return instance.lower() == "true", fixes
@@ -412,29 +464,46 @@ def svc_schema_repair(body, transport=None):
         raise ServiceError(400, "bad_param", "raw_output must be a string")
     schema = body.get("json_schema") or {}
     try:
+        unchecked = sorted(_unchecked_keywords(schema))
+        _validate(None, schema)
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        raise ServiceError(400, "bad_param",
+                           "json_schema is not a usable JSON Schema object")
+    try:
         data, fixes = _repair_json(raw)
         repaired = bool(fixes)
-    except (json.JSONDecodeError, ValueError):
+    except ValueError:
         return 200, {"ok": True, "repaired": False, "valid": False, "data": None,
                      "fixes_applied": [], "errors": [{"path": "$",
-                     "error": "unrepairable_json"}], "billable": True}
+                     "error": "unrepairable_json"}], "billable": False}
     if body.get("coerce_types"):
         data, cfixes = _coerce(data, schema)
         fixes += [f for f in cfixes if f not in fixes]
         repaired = repaired or bool(cfixes)
-    errors = _validate(data, schema)
+    try:
+        errors = _validate(data, schema)
+    except (AttributeError, KeyError, TypeError):
+        raise ServiceError(400, "bad_param",
+                           "json_schema is not a usable JSON Schema object")
     return 200, {"ok": True, "repaired": repaired, "valid": not errors,
                  "data": data if not errors else None,
-                 "fixes_applied": fixes, "errors": errors, "billable": True}
+                 "fixes_applied": fixes, "errors": errors,
+                 "unchecked_keywords": unchecked, "billable": True}
 
 
 # --------------------------------------------------------------------------
 # X07 SandBoxRun-402: POST /v1/security/command-guard (static analysis only;
 # user input is NEVER executed anywhere in this service).
 # --------------------------------------------------------------------------
+# Several rules scan ahead from every match, which is quadratic in the length
+# of the command, so the length is capped.
+MAX_COMMAND_CHARS = 8192
+_SHELL = r"(sudo\s+(-\S+\s+)*)?(/\S*/)?(ba|da|z|k)?sh\b"
+
 _GUARD_RULES = [
-    ("PIPE_TO_SHELL", 70, r"(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba)?sh\b", "Remote script piped directly to a shell"),
-    ("RM_RF_ROOT", 40, r"rm\s+-[a-z]*r[a-z]*f[a-z]*\s+/(?:\s|$|\*)", "Recursive force delete of filesystem root"),
+    ("PIPE_TO_SHELL", 70, r"(curl|wget)\b[^|]*\|\s*" + _SHELL, "Remote script piped directly to a shell"),
+    ("SUBSTITUTE_TO_SHELL", 70, r"(\b(ba|da|z|k)?sh\s+(-\S+\s+)*|\b(eval|source)\s+|(^|\s)\.\s+)[\"']?([<$]\(|`)\s*(curl|wget)\b", "Remote script run through command or process substitution"),
+    ("RM_RF_ROOT", 40, r"rm\s+-[a-z]*r[a-z]*f[a-z]*\s+[\"']?/[\"']?(?:[\s;&|*]|$)", "Recursive force delete of filesystem root"),
     ("RM_RF_HOME", 35, r"rm\s+-[a-z]*r[a-z]*f[a-z]*\s+(~|\$HOME)", "Recursive force delete of home directory"),
     ("RM_RF_GENERIC", 25, r"rm\s+-[a-z]*r[a-z]*f", "Recursive force delete"),
     ("FORK_BOMB", 40, r":\(\)\s*\{", "Shell fork bomb"),
@@ -448,7 +517,7 @@ _GUARD_RULES = [
     ("REVERSE_SHELL_NC", 40, r"\bnc(at)?\b[^;]*\s-e\s", "Netcat reverse shell"),
     ("REVERSE_SHELL_DEVTCP", 40, r"/dev/tcp/", "Bash /dev/tcp reverse shell channel"),
     ("REVERSE_SHELL_PY", 40, r"socket\.socket[^;]*subprocess|pty\.spawn", "Python reverse shell pattern"),
-    ("B64_PIPE_SHELL", 35, r"base64\s+(-d|--decode)[^;]*\|\s*(ba)?sh", "Base64-decoded payload piped to shell"),
+    ("B64_PIPE_SHELL", 35, r"base64\s+(-d|--decode)[^;]*\|\s*" + _SHELL, "Base64-decoded payload piped to shell"),
     ("HISTORY_CLEAR", 20, r"history\s+-c|>\s*~?/\.bash_history|unset\s+HISTFILE", "Shell history tampering"),
     ("SUDO_PRIV", 25, r"\bsudo\b[^;]*(su\b|bash|sh\b|visudo|passwd)", "Sudo privilege escalation"),
     ("PASSWD_SHADOW", 35, r"(cat|less|more|cp)\b[^;]*/etc/(passwd|shadow)", "Reading account databases"),
@@ -475,10 +544,27 @@ _INJECTION_PATTERNS = [
 ]
 
 
+def _normalise_rm(match):
+    """Spell every recursive forced rm as "rm -rf", the form the rules know."""
+    options = match[1].split()
+    short = "".join(o for o in options if not o.startswith("--")).lower()
+    if ("r" in short or "--recursive" in options) \
+            and ("f" in short or "--force" in options):
+        return "rm -rf"
+    return match[0]
+
+
 def svc_command_guard(body, transport=None):
     command = body.get("command")
     if not isinstance(command, str) or not command.strip():
         raise ServiceError(400, "bad_param", "command must be a non-empty string")
+    if len(command) > MAX_COMMAND_CHARS:
+        raise ServiceError(400, "bad_param",
+                           f"command is longer than {MAX_COMMAND_CHARS} characters")
+    context = body.get("context_text") or ""
+    if not isinstance(context, str):
+        raise ServiceError(400, "bad_param", "context_text must be a string")
+    command = re.sub(r"\brm((?:\s+-[-a-zA-Z]*)+)", _normalise_rm, command)
     findings = []
     score = 0
     for rule_id, weight, pattern, detail in _GUARD_RULES:
@@ -486,7 +572,6 @@ def svc_command_guard(body, transport=None):
             findings.append({"rule": rule_id, "detail": detail})
             score += weight
     signals = []
-    context = body.get("context_text") or ""
     for sig_id, pattern in _INJECTION_PATTERNS:
         if re.search(pattern, context, re.IGNORECASE):
             signals.append({"signal": sig_id})

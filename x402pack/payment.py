@@ -10,12 +10,16 @@ It exists so the anti-replay middleware and the four-element binding checks
 import base64
 import hashlib
 import json
+import re
 import time
 from decimal import Decimal, InvalidOperation
 
 from . import config
 
 MOCK_SIG_PREFIX = "MOCK-SIG-"
+# No "|" here: it separates the signed fields, so allowing it would let one
+# signature stand for two different (payer, nonce) pairs.
+_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
 class PaymentError(Exception):
@@ -105,6 +109,8 @@ class RecordingMockVerifier:
             required = Decimal(str(price))
         except InvalidOperation:
             fail("bad_amount", "amount is not a valid decimal")
+        if not amount.is_finite():
+            fail("bad_amount", "amount is not a finite decimal")
         if amount < required:
             fail("amount_too_low", f"amount {amount} below route price {required}")
         # Rule 3 element 3: asset must be Base USDC on the expected network.
@@ -116,14 +122,16 @@ class RecordingMockVerifier:
         if payload.get("resourceHash") != resource_hash(method, path, body_bytes):
             fail("resource_mismatch", "payment not bound to this resource request")
         # Validity window.
-        try:
-            valid_before = int(payload.get("validBefore", 0))
-        except (TypeError, ValueError):
+        valid_before = payload.get("validBefore")
+        if type(valid_before) is not int or valid_before >= 2 ** 63:
             fail("bad_validity", "validBefore is not an integer timestamp")
         if valid_before < int(time.time()):
             fail("payment_expired", "payment validBefore has passed")
-        if not payload.get("payer") or not payload.get("nonce"):
-            fail("malformed_payment", "payer and nonce are required")
+        for field in ("payer", "nonce"):
+            value = payload.get(field)
+            if not isinstance(value, str) or not _ID_RE.fullmatch(value):
+                fail("malformed_payment",
+                     f"{field} must be 1-128 letters, digits or _ . : -")
         self.decisions.append({"ok": True, "code": "verified",
                                "payer": payload.get("payer"),
                                "nonce": payload.get("nonce")})

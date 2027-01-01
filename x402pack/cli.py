@@ -21,13 +21,18 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "serve":
         pack = Pack(transport=MockTransport(samples.routes())) if args.mock else Pack()
-        server = create_server(args.host, args.port, pack)
+        try:
+            server = create_server(args.host, args.port, pack)
+        except (OSError, ValueError, OverflowError) as e:
+            ap.exit(1, f"error: cannot listen on {args.host}:{args.port}: {e}\n")
         print(f"listening on http://{args.host}:{args.port} "
               f"({'mock' if args.mock else 'live'} transport)")
         try:
             server.serve_forever()
         except KeyboardInterrupt:
-            server.shutdown()
+            pass
+        finally:
+            server.server_close()
 
 
 if __name__ == "__main__":

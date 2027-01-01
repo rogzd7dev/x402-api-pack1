@@ -2,8 +2,9 @@
 
 The first five P0 endpoints of an x402 paid-API spec, implemented as a
 pure-stdlib Python prototype with a Guardian-Security anti-replay mock
-middleware. Offline and loopback only: payments are **mock**
-credentials, there are **no private keys, no signing keys, no chain
+middleware. The server binds to loopback only, and with `--mock` it is
+fully offline; without `--mock`, X01 and X03 fetch the public URL named in
+the request. Payments are **mock** credentials, there are **no private keys, no signing keys, no chain
 interaction and no order placement** anywhere in this codebase.
 
 ## Endpoints (all POST, all paid, all read-only)
@@ -19,9 +20,10 @@ interaction and no order placement** anywhere in this codebase.
 Free routes: `GET /healthz`, `GET /openapi.json`, `GET /stats`.
 
 Failed work is never billed: responses carry `billable: false` whenever
-the upstream work failed (fetch timeout, unreachable MCP server,
-replay, validation rejection), and settlement is recorded only on the
-successful-delivery path.
+the work failed (fetch timeout, upstream HTTP error, unreachable MCP
+server, JSON that cannot be repaired, replay, rejected input), and
+settlement is recorded only on the successful-delivery path. A failed call
+still uses up its `(payer, nonce)`, so a retry needs a new nonce.
 
 ## Payment flow (x402, mock)
 
@@ -44,8 +46,9 @@ successful-delivery path.
    `(payer, nonce)` primary key, `INSERT ... ON CONFLICT DO NOTHING`;
    only the winner executes and settles; `cleanup()` deletes only rows
    whose `validBefore` has fully expired.
-2. **Settle-before-deliver** — `server.Pack.handle_paid` records the mock
-   settlement in the claim ledger before the service result is delivered;
+2. **Settle-before-deliver** — when the work succeeded,
+   `server.Pack.handle_paid` records the mock settlement in the claim
+   ledger before the service result is delivered;
    the ledger event order (`claim < settle < deliver`) is unit-tested.
 3. **Four-element binding** — `payment.RecordingMockVerifier`: `payTo`
    equals the server address, `amount >=` route price, `asset` is Base
@@ -72,7 +75,7 @@ x402pack/
   server.py      http.server layer + middleware pipeline + OpenAPI doc
   cli.py         `serve` entry point (--mock for offline fixtures)
   samples.py     deterministic mock fixtures (web page, MCP server, OAuth)
-tests/test_x402pack.py   66 unit tests
+tests/                   92 unit tests
 demo_http_run.sh         offline HTTP acceptance run (writes logs/http_run.log)
 ```
 
@@ -100,8 +103,19 @@ bash demo_http_run.sh
   tiktoken (stdlib-only); counts are exact for the estimator and fully
   reproducible.
 - X01 screenshot output is a fixed mock byte string; no browser engine.
-- DNS-based SSRF resolution is out of scope offline: literal IPs and
-  known internal hostnames are blocked, hostnames are passed through.
+- SSRF guard: internal hostnames and every spelling of a non-public IP
+  address are refused up front. The live transport also resolves the host
+  and checks each redirect, but it connects with a second lookup, so a DNS
+  server that changes its answer in between is not covered.
+- X01's `final_url` repeats the requested URL; redirects are not reported.
+- X03 reads plain JSON answers only. A live MCP server that answers with an
+  event stream, or that needs a session id, is reported as unreachable.
+- X06 checks `type`, `required`, `properties`, `items` and `enum`; any
+  other schema keyword it met is listed in `unchecked_keywords`.
+- X07 matches a fixed list of patterns. `NONE` means that no pattern
+  matched, not that the command is safe to run. `allow` is true below a
+  score of 40, so some medium findings are still allowed.
+- The claim ledger lives in memory, so a restart forgets used nonces.
 - X03's `full_audit` flag and X05's `multi_agent_audit` flag select the
   spec's higher price tiers; the spec request examples do not name these
   flags, so the field names are this pack's choice (documented here).
